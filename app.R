@@ -7,6 +7,8 @@ library(tidyr)
 library(DT)
 library(memoise)
 library(cachem)
+library(ggplot2)
+library(ggrepel)
 
 # --- helpers ------------------------------------------------------------------
 
@@ -1143,9 +1145,263 @@ ui <- page_sidebar(
         ),
         uiOutput("player_cards")
       )
+    ),
+
+    nav_panel(
+      "Stat Plotter",
+      div(
+        style = "height: calc(100vh - 150px); overflow-y: auto; padding: 1rem;",
+        layout_column_wrap(
+          width = "170px",
+          fill = FALSE,
+          selectizeInput("plot_x", "X axis", choices = NULL),
+          selectizeInput("plot_y", "Y axis", choices = NULL),
+          selectizeInput("plot_fill", "Fill", choices = NULL),
+          selectizeInput(
+            "plot_teams",
+            "Teams",
+            choices = NULL,
+            multiple = TRUE,
+            options = list(placeholder = "All teams")
+          )
+        ),
+        div(
+          class = "d-flex flex-wrap align-items-center",
+          style = "column-gap: 1.5rem;",
+          checkboxInput(
+            "plot_top10",
+            "Label top 10 only (by combined x + y rank)",
+            value = TRUE
+          ),
+          conditionalPanel(
+            condition = "input.plot_teams && input.plot_teams.length > 0",
+            checkboxInput(
+              "plot_fade",
+              "Keep other teams as faded context",
+              value = FALSE
+            )
+          )
+        ),
+        plotOutput("stat_plot", height = "calc(100vh - 340px)")
+      )
     )
   )
 )
+
+# --- stat plotter -------------------------------------------------------------
+
+# Raw count columns that get an on-the-fly per-96 counterpart in the plotter
+# (the g+ components already have theirs from add_ga_columns()), so a scatter
+# of two totals isn't just a playing-time chart.
+PLOT_COUNT_STATS <- c(
+  "shots",
+  "shots_on_target",
+  "goals",
+  "xgoals",
+  "key_passes",
+  "primary_assists",
+  "xassists",
+  "goals_plus_primary_assists",
+  "xgoals_plus_xassists",
+  "attempted_passes",
+  "passes_completed_over_expected",
+  "points_added",
+  "xpoints_added"
+)
+
+PLOT_EXCLUDE <- c("player_id", "team_id")
+
+# Hand-picked starting point: chance creation (key passes vs xA, filled by
+# g+ passing). Falls back to whatever's available if a column is missing.
+PLOT_DEFAULTS <- list(
+  x = c("key_passes_p96", "xgoals_p96", "xgoals"),
+  y = c("xassists_p96", "goals_added_p96", "goals_added"),
+  fill = c("ga_passing_p96", "goals_added_p96")
+)
+
+add_plot_rates <- function(df) {
+  if (!"minutes_played" %in% names(df)) {
+    return(df)
+  }
+  need <- setdiff(
+    intersect(PLOT_COUNT_STATS, names(df)),
+    sub("_p96$", "", grep("_p96$", names(df), value = TRUE))
+  )
+  .append_p96(df, need)
+}
+
+stat_label <- function(col) {
+  per96 <- grepl("_p96$", col)
+  lbl <- gsub("_", " ", sub("_p96$", "", col))
+  lbl <- sub("^ga ", "g+ ", lbl)
+  lbl <- gsub("\\bxassists\\b", "xA", lbl)
+  lbl <- gsub("\\bxgoals\\b", "xG", lbl)
+  lbl <- sub("^goals added$", "g+ total", lbl)
+  if (per96) paste(lbl, "per 96") else lbl
+}
+
+# Named vector (label -> column) of numeric columns the user can plot,
+# in COLUMN_ORDER first and anything else after.
+plot_stat_choices <- function(df) {
+  cols <- names(df)[vapply(df, is.numeric, logical(1))]
+  cols <- setdiff(cols, PLOT_EXCLUDE)
+  ordered <- c(
+    intersect(COLUMN_ORDER, cols),
+    setdiff(cols, COLUMN_ORDER)
+  )
+  setNames(ordered, vapply(ordered, stat_label, character(1)))
+}
+
+plot_fill_choices <- function(df) {
+  cats <- c(Team = "team_abbreviation", Position = "general_position")
+  cats <- cats[cats %in% names(df)]
+  list(
+    " " = c("None" = "none"),
+    "Category" = cats,
+    "Stat" = plot_stat_choices(df)
+  )
+}
+
+pick_default <- function(prefs, choices) {
+  hit <- intersect(prefs, choices)
+  if (length(hit) > 0) hit[1] else choices[1]
+}
+
+# Builds the scatter. Returns NULL when there's nothing to draw.
+#   teams        — team abbreviations to restrict to (empty = everyone)
+#   fade_others  — keep non-selected teams as faded context instead of
+#                  dropping them (only matters when teams is non-empty)
+#   top10_only   — label only the 10 players with the best combined x + y
+#                  rank (within the selected players); FALSE labels everyone
+#                  selected
+build_stat_plot <- function(
+  df,
+  x,
+  y,
+  fill = "none",
+  teams = character(0),
+  fade_others = FALSE,
+  top10_only = TRUE
+) {
+  if (is.null(df) || !all(c(x, y) %in% names(df))) {
+    return(NULL)
+  }
+
+  df <- df |>
+    mutate(.x = .data[[x]], .y = .data[[y]]) |>
+    filter(is.finite(.x), is.finite(.y))
+
+  has_team <- "team_abbreviation" %in% names(df)
+  df$.sel <- if (length(teams) > 0 && has_team) {
+    df$team_abbreviation %in% teams
+  } else {
+    TRUE
+  }
+
+  # The same player shows once per season when seasons are split — tag the
+  # label so two points with one name aren't indistinguishable.
+  name <- if ("player_name" %in% names(df)) df$player_name else df$player_id
+  multi_season <- "season_name" %in% names(df) &&
+    dplyr::n_distinct(df$season_name) > 1
+  df$.label <- if (multi_season) {
+    paste0(name, " (", df$season_name, ")")
+  } else {
+    name
+  }
+
+  # Fill is always mapped (to a constant when "none") so the layers below
+  # don't need two code paths; the "none" case just hides its legend.
+  use_fill <- !is.null(fill) && fill != "none" && fill %in% names(df)
+  df$.fill <- if (use_fill) df[[fill]] else "All"
+
+  sel <- filter(df, .sel)
+  if (nrow(sel) == 0) {
+    return(NULL)
+  }
+  context <- if (fade_others) filter(df, !.sel) else df[0, ]
+
+  sel$.score <- rank(sel$.x) + rank(sel$.y)
+  labeled <- if (top10_only) {
+    slice_max(sel, .score, n = 10, with_ties = FALSE)
+  } else {
+    sel
+  }
+
+  p <- ggplot(mapping = aes(.x, .y, fill = .fill))
+  if (nrow(context) > 0) {
+    p <- p +
+      geom_point(
+        data = context,
+        shape = 21,
+        color = "grey60",
+        size = 2.5,
+        alpha = 0.3,
+        stroke = 0.2
+      )
+  }
+  p <- p +
+    geom_point(
+      data = sel,
+      shape = 21,
+      color = "grey25",
+      size = 3.6,
+      stroke = 0.3
+    ) +
+    geom_text_repel(
+      data = labeled,
+      aes(label = .label),
+      size = 3.4,
+      max.overlaps = Inf,
+      min.segment.length = 0,
+      segment.color = "grey60",
+      box.padding = 0.4
+    )
+
+  p <- p +
+    if (!use_fill) {
+      scale_fill_manual(values = c(All = "#1b7a5c"), guide = "none")
+    } else if (is.numeric(df$.fill)) {
+      rng <- range(df$.fill, na.rm = TRUE)
+      if (rng[1] < 0 && rng[2] > 0) {
+        scale_fill_gradient2(
+          name = stat_label(fill),
+          low = "#d95f02",
+          mid = "grey85",
+          high = "#1b9e77",
+          midpoint = 0
+        )
+      } else {
+        scale_fill_viridis_c(name = stat_label(fill))
+      }
+    } else {
+      scale_fill_discrete(name = gsub("_", " ", fill))
+    }
+
+  subtitle <- sprintf(
+    "%d players%s | %s",
+    nrow(sel),
+    if (length(teams) > 0) paste0(" | ", paste(teams, collapse = ", ")) else "",
+    if (top10_only) {
+      "labeled: top 10 by combined x + y rank"
+    } else {
+      "all players labeled"
+    }
+  )
+
+  p +
+    labs(
+      title = sprintf("%s vs %s", stat_label(y), stat_label(x)),
+      subtitle = subtitle,
+      x = stat_label(x),
+      y = stat_label(y),
+      caption = "Data: American Soccer Analysis"
+    ) +
+    theme_minimal(base_size = 13) +
+    theme(
+      panel.grid.minor = element_blank(),
+      plot.title = element_text(face = "bold", size = 17)
+    )
+}
 
 # --- server -------------------------------------------------------------------
 
@@ -1301,6 +1557,91 @@ server <- function(input, output, session) {
 
     render_player_cards(ratings)
   })
+
+  # --- Stat Plotter ---------------------------------------------------------
+  plot_df <- reactive({
+    df <- agg_data()
+    req(df)
+    add_plot_rates(df)
+  })
+
+  # Repopulate the dropdowns whenever the loaded data changes (different
+  # stat type, league, aggregation), keeping the current pick if it still
+  # exists and otherwise falling back to the chance-creation defaults.
+  observeEvent(plot_df(), {
+    df <- plot_df()
+    stats <- plot_stat_choices(df)
+    req(length(stats) >= 2)
+
+    keep_or <- function(cur, choices, default) {
+      if (!is.null(cur) && cur %in% choices) cur else default
+    }
+
+    updateSelectizeInput(
+      session,
+      "plot_x",
+      choices = stats,
+      selected = keep_or(
+        input$plot_x,
+        stats,
+        pick_default(PLOT_DEFAULTS$x, stats)
+      )
+    )
+    updateSelectizeInput(
+      session,
+      "plot_y",
+      choices = stats,
+      selected = keep_or(
+        input$plot_y,
+        stats,
+        pick_default(PLOT_DEFAULTS$y, stats[-1])
+      )
+    )
+
+    fill_choices <- plot_fill_choices(df)
+    fill_default <- if (any(PLOT_DEFAULTS$fill %in% stats)) {
+      pick_default(PLOT_DEFAULTS$fill, stats)
+    } else {
+      "none"
+    }
+    updateSelectizeInput(
+      session,
+      "plot_fill",
+      choices = fill_choices,
+      selected = keep_or(input$plot_fill, unlist(fill_choices), fill_default)
+    )
+
+    teams <- if ("team_abbreviation" %in% names(df)) {
+      sort(unique(na.omit(df$team_abbreviation)))
+    } else {
+      character(0)
+    }
+    updateSelectizeInput(
+      session,
+      "plot_teams",
+      choices = teams,
+      selected = intersect(input$plot_teams, teams)
+    )
+  })
+
+  output$stat_plot <- renderPlot(
+    {
+      req(input$plot_x, input$plot_y)
+      df <- plot_df()
+      p <- build_stat_plot(
+        df,
+        x = input$plot_x,
+        y = input$plot_y,
+        fill = input$plot_fill %||% "none",
+        teams = input$plot_teams %||% character(0),
+        fade_others = isTRUE(input$plot_fade),
+        top10_only = isTRUE(input$plot_top10)
+      )
+      validate(need(!is.null(p), "No players to plot for this selection."))
+      p
+    },
+    res = 96
+  )
 
   active_data <- reactive({
     if (identical(input$tabs, "Game Stats")) game_data() else agg_data()

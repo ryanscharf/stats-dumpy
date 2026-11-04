@@ -8,7 +8,7 @@ Data comes live from ASA via the [`itscalledsoccer`](https://github.com/American
 
 ```r
 # install.packages("pak")  # if you don't have pak yet
-pak::pak(c("shiny", "bslib", "bsicons", "itscalledsoccer", "dplyr", "tidyr", "DT", "memoise", "cachem"))
+pak::pak(c("shiny", "bslib", "bsicons", "itscalledsoccer", "dplyr", "tidyr", "DT", "memoise", "cachem", "ggplot2", "ggrepel"))
 shiny::runApp("app.R")
 ```
 
@@ -25,7 +25,7 @@ The sidebar controls what gets fetched:
 - **Force Refresh** — bypasses the cache and re-fetches from ASA immediately, for when you know something changed (e.g. right after a match)
 - **Download CSV** — exports whichever table (Aggregate or Game Stats) is currently active, filtered by Minimum Minutes
 
-Three tabs consume that data:
+Four tabs consume that data:
 
 ### Aggregate Stats
 
@@ -55,6 +55,16 @@ A rated, position-grouped card view built on top of the Aggregate Stats ("xGoals
 3. Ranked within their position group and rendered as a card showing the composite score, rank, and four key stat tiles with percentile coloring (green/yellow/red)
 
 The displayed tiles aren't always identical to the composite inputs above — FB and CB cards swap in `ga_interrupting_p96` ("Int+/96") as a defense-specific stat instead of always showing the flattened g+/96 total, since g+'s six action components (see below) let defenders be judged on the component that actually reflects defending rather than a blended on/off-ball score. CB leads with Int+/96; FB shows it as its second tile alongside xPass%, since fullback play still leans more attacking.
+
+### Stat Plotter
+
+A one-off scatter plot builder over whatever the Aggregate Stats tab currently has loaded (so it follows the sidebar's leagues, seasons, aggregation toggles and Minimum Minutes — no separate fetch):
+
+- **X axis / Y axis / Fill** — any numeric column. Raw count stats (`key_passes`, `xassists`, `xgoals`, `shots`, etc.) also get an on-the-fly `_p96` per-96 counterpart so two totals aren't just a playing-time chart; the g+ components already have theirs. Fill can also be a category (Team, Position), or None. A fill that spans zero (e.g. g+ passing) uses a diverging orange/green scale centered on 0; an all-positive one uses viridis. Defaults to chance creation: key passes/96 vs xA/96, filled by g+ passing/96.
+- **Teams** — restricts the plot to the selected teams. "Keep other teams as faded context" instead keeps everyone else as faint unlabeled dots so a team's players stay readable against the league. Unavailable when Aggregate across teams is on (that drops the team column).
+- **Label top 10 only** — on labels the 10 selected players with the best combined rank across the x and y stats (higher is treated as better on both, so it isn't meaningful for stats where lower is better). Off labels every selected player, which is most useful once filtered to a team.
+
+When seasons aren't aggregated, a player appears once per season, and labels are suffixed with the season so the dots can be told apart. Players with no value for either axis (e.g. goalkeepers on outfield-only g+ components) are dropped rather than plotted at 0. The plotting logic lives in `build_stat_plot()` in `app.R`, separate from the Shiny wiring.
 
 ## Goals Added components
 
