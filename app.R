@@ -55,6 +55,7 @@ cached <- list(
   get_goalkeeper_goals_added = .memoize_asa(asa$get_goalkeeper_goals_added),
   get_player_salaries = .memoize_asa(asa$get_player_salaries),
   get_players = .memoize_asa(asa$get_players),
+  get_games = .memoize_asa(asa$get_games),
   get_teams = .memoize_asa(asa$get_teams)
 )
 
@@ -91,6 +92,7 @@ COLUMN_ORDER <- c(
   "competition",
   "game_id",
   "date",
+  "matchday",
   # playing time
   "minutes_played",
   "count_games",
@@ -800,6 +802,7 @@ fetch_games <- function(leagues, seasons) {
       df <- add_gk_save_pct(df)
       ga <- fetch_ga_totals(leagues, seasons, by_game = TRUE)
       df <- add_ga_columns(df, ga)
+      df <- add_game_dates(df, leagues, seasons)
       attach_names(df, leagues)
     },
     error = function(e) {
@@ -811,6 +814,48 @@ fetch_games <- function(leagues, seasons) {
       NULL
     }
   )
+}
+
+# ASA's by-game player endpoints return game_id but no date, so look the
+# date up from the games endpoint. Dates are taken in US Eastern time so
+# evening kickoffs don't roll over to the next day (ASA stores UTC).
+add_game_dates <- function(df, leagues, seasons) {
+  if (is.null(df) || !"game_id" %in% names(df)) {
+    return(df)
+  }
+  games <- tryCatch(
+    cached$get_games(
+      leagues = as.list(leagues),
+      seasons = if (length(seasons) == 0) NULL else as.list(seasons)
+    ),
+    error = function(e) NULL
+  )
+  if (is.null(games) || !"date_time_utc" %in% names(games)) {
+    return(df)
+  }
+  for (col in c("matchday", "season_name")) {
+    if (!col %in% names(games)) games[[col]] <- NA
+  }
+  dates <- games |>
+    transmute(
+      game_id,
+      date = as.Date(
+        as.POSIXct(date_time_utc, tz = "UTC"),
+        tz = "America/New_York"
+      ),
+      matchday = suppressWarnings(as.integer(matchday)),
+      .games_season = season_name
+    ) |>
+    distinct(game_id, .keep_all = TRUE)
+  df <- df |>
+    select(-any_of(c("date", "matchday"))) |>
+    left_join(dates, by = "game_id")
+  # The by-game player endpoints don't return season_name; fill it in from
+  # the games table so it can be used for faceting/labels.
+  if (!"season_name" %in% names(df)) {
+    df$season_name <- df$.games_season
+  }
+  select(df, -.games_season)
 }
 
 # --- card helpers -------------------------------------------------------------
@@ -1151,38 +1196,83 @@ ui <- page_sidebar(
       "Stat Plotter",
       div(
         style = "height: calc(100vh - 150px); overflow-y: auto; padding: 1rem;",
-        layout_column_wrap(
-          width = "170px",
-          fill = FALSE,
-          selectizeInput("plot_x", "X axis", choices = NULL),
-          selectizeInput("plot_y", "Y axis", choices = NULL),
-          selectizeInput("plot_fill", "Fill", choices = NULL),
-          selectizeInput(
-            "plot_teams",
-            "Teams",
-            choices = NULL,
-            multiple = TRUE,
-            options = list(placeholder = "All teams")
-          )
-        ),
-        div(
-          class = "d-flex flex-wrap align-items-center",
-          style = "column-gap: 1.5rem;",
-          checkboxInput(
-            "plot_top10",
-            "Label top 10 only (by combined x + y rank)",
-            value = TRUE
+        radioButtons(
+          "plot_mode",
+          NULL,
+          choices = c(
+            "League scatter" = "scatter",
+            "Player over time" = "player"
           ),
-          conditionalPanel(
-            condition = "input.plot_teams && input.plot_teams.length > 0",
+          inline = TRUE
+        ),
+        conditionalPanel(
+          condition = "input.plot_mode == 'scatter'",
+          layout_column_wrap(
+            width = "170px",
+            fill = FALSE,
+            selectizeInput("plot_x", "X axis", choices = NULL),
+            selectizeInput("plot_y", "Y axis", choices = NULL),
+            selectizeInput("plot_fill", "Fill", choices = NULL),
+            selectizeInput(
+              "plot_teams",
+              "Teams",
+              choices = NULL,
+              multiple = TRUE,
+              options = list(placeholder = "All teams")
+            )
+          ),
+          div(
+            class = "d-flex flex-wrap align-items-center",
+            style = "column-gap: 1.5rem;",
             checkboxInput(
-              "plot_fade",
-              "Keep other teams as faded context",
-              value = FALSE
+              "plot_top10",
+              "Label top 10 only (by combined x + y rank)",
+              value = TRUE
+            ),
+            conditionalPanel(
+              condition = "input.plot_teams && input.plot_teams.length > 0",
+              checkboxInput(
+                "plot_fade",
+                "Keep other teams as faded context",
+                value = FALSE
+              )
             )
           )
         ),
-        plotOutput("stat_plot", height = "calc(100vh - 340px)")
+        conditionalPanel(
+          condition = "input.plot_mode == 'player'",
+          layout_column_wrap(
+            width = "220px",
+            fill = FALSE,
+            selectizeInput(
+              "pl_player",
+              "Player",
+              choices = NULL,
+              options = list(placeholder = "Type a player name")
+            ),
+            selectizeInput(
+              "pl_stats",
+              "Stats (Y axis)",
+              choices = NULL,
+              multiple = TRUE
+            ),
+            radioButtons(
+              "pl_x",
+              "X axis",
+              choices = c("Date" = "date", "Matchday" = "matchday"),
+              inline = TRUE
+            )
+          ),
+          checkboxInput("pl_cumulative", "Cumulative", value = FALSE)
+        ),
+        conditionalPanel(
+          condition = "input.plot_mode == 'scatter'",
+          plotOutput("stat_plot", height = "calc(100vh - 380px)")
+        ),
+        conditionalPanel(
+          condition = "input.plot_mode == 'player'",
+          plotOutput("player_plot", height = "calc(100vh - 380px)")
+        )
       )
     )
   )
@@ -1209,7 +1299,7 @@ PLOT_COUNT_STATS <- c(
   "xpoints_added"
 )
 
-PLOT_EXCLUDE <- c("player_id", "team_id")
+PLOT_EXCLUDE <- c("player_id", "team_id", "matchday")
 
 # Hand-picked starting point: chance creation (key passes vs xA, filled by
 # g+ passing). Falls back to whatever's available if a column is missing.
@@ -1394,11 +1484,66 @@ build_stat_plot <- function(
       subtitle = subtitle,
       x = stat_label(x),
       y = stat_label(y),
-      caption = "Data: American Soccer Analysis"
+      caption = "Data: American Soccer Analysis\nChart: @ryanscharf.com"
     ) +
     theme_minimal(base_size = 13) +
     theme(
       panel.grid.minor = element_blank(),
+      plot.title = element_text(face = "bold", size = 17)
+    )
+}
+
+# Line/point chart of one player's per-game stats over time.
+#   stats      — columns of df to plot (one line each)
+#   x          — "date" or "matchday"
+#   cumulative — running total instead of per-game values
+build_player_plot <- function(df, player, stats, x = "date", cumulative = FALSE) {
+  stats <- intersect(stats, names(df))
+  if (is.null(df) || length(stats) == 0 || !x %in% names(df)) {
+    return(NULL)
+  }
+  d <- df |>
+    filter(player_id == player, !is.na(.data[[x]])) |>
+    arrange(.data[[x]])
+  if (nrow(d) == 0) {
+    return(NULL)
+  }
+  multi_season <- "season_name" %in% names(d) &&
+    dplyr::n_distinct(d$season_name) > 1
+  name <- if ("player_name" %in% names(d)) d$player_name[1] else player
+
+  labels <- vapply(stats, stat_label, character(1))
+  long <- d |>
+    select(all_of(c(x, stats)), any_of("season_name")) |>
+    pivot_longer(all_of(stats), names_to = "stat", values_to = "value") |>
+    mutate(stat = factor(labels[stat], levels = unname(labels))) |>
+    group_by(stat, across(any_of(if (x == "matchday") "season_name"))) |>
+    mutate(value = if (cumulative) cumsum(coalesce(value, 0)) else value) |>
+    ungroup()
+
+  p <- ggplot(long, aes(.data[[x]], value, color = stat)) +
+    geom_line(linewidth = 0.9, na.rm = TRUE) +
+    geom_point(size = 2.4, na.rm = TRUE)
+  if (x == "matchday" && multi_season) {
+    p <- p + facet_wrap(~season_name)
+  }
+  p +
+    scale_color_brewer(palette = "Dark2", name = NULL) +
+    labs(
+      title = sprintf(
+        "%s: %s%s",
+        name,
+        if (cumulative) "cumulative " else "",
+        paste(labels, collapse = " vs ")
+      ),
+      x = if (x == "date") "Date" else "Matchday",
+      y = if (cumulative) "Running total" else "Per game",
+      caption = "Data: American Soccer Analysis\nChart: @ryanscharf.com"
+    ) +
+    theme_minimal(base_size = 13) +
+    theme(
+      panel.grid.minor = element_blank(),
+      legend.position = "top",
       plot.title = element_text(face = "bold", size = 17)
     )
 }
@@ -1500,7 +1645,11 @@ server <- function(input, output, session) {
   })
   output$game_table <- renderDT({
     req(game_data())
-    make_dt(game_data())
+    df <- game_data()
+    if ("date" %in% names(df)) {
+      df <- arrange(df, date)
+    }
+    make_dt(df)
   })
 
   output$player_cards <- renderUI({
@@ -1638,6 +1787,59 @@ server <- function(input, output, session) {
         top10_only = isTRUE(input$plot_top10)
       )
       validate(need(!is.null(p), "No players to plot for this selection."))
+      p
+    },
+    res = 96
+  )
+
+  # --- Player over time -----------------------------------------------------
+  observeEvent(game_data(), {
+    df <- game_data()
+    req(df, "player_id" %in% names(df))
+    names_col <- if ("player_name" %in% names(df)) df$player_name else df$player_id
+    pl <- distinct(
+      dplyr::tibble(id = df$player_id, name = names_col),
+      id,
+      .keep_all = TRUE
+    ) |>
+      arrange(name)
+    updateSelectizeInput(
+      session,
+      "pl_player",
+      choices = setNames(pl$id, pl$name),
+      selected = if (isTruthy(input$pl_player) && input$pl_player %in% pl$id) {
+        input$pl_player
+      } else {
+        character(0)
+      },
+      server = FALSE
+    )
+
+    stats <- plot_stat_choices(add_plot_rates(df))
+    keep <- intersect(input$pl_stats, stats)
+    if (length(keep) == 0) {
+      keep <- intersect(c("goals", "xgoals"), stats)
+    }
+    updateSelectizeInput(session, "pl_stats", choices = stats, selected = keep)
+  })
+
+  output$player_plot <- renderPlot(
+    {
+      df <- game_data()
+      validate(need(!is.null(df), "Fetch data first."))
+      validate(need(isTruthy(input$pl_player), "Pick a player."))
+      validate(need(length(input$pl_stats) > 0, "Pick at least one stat."))
+      p <- build_player_plot(
+        add_plot_rates(df),
+        player = input$pl_player,
+        stats = input$pl_stats,
+        x = input$pl_x %||% "date",
+        cumulative = isTRUE(input$pl_cumulative)
+      )
+      validate(need(
+        !is.null(p),
+        "No games with that x-axis value for this player (matchday isn't available for every league)."
+      ))
       p
     },
     res = 96
