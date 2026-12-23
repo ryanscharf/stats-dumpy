@@ -25,7 +25,7 @@ The sidebar controls what gets fetched:
 - **Force Refresh** — bypasses the cache and re-fetches from ASA immediately, for when you know something changed (e.g. right after a match)
 - **Download CSV** — exports whichever table (Aggregate or Game Stats) is currently active, filtered by Minimum Minutes
 
-Four tabs consume that data:
+Five tabs consume that data:
 
 ### Aggregate Stats
 
@@ -41,20 +41,54 @@ Columns are ordered by `COLUMN_ORDER` in `app.R` (identity/meta → playing time
 
 The same xG/xPass/g+ shape as Aggregate Stats, but split out per player-per-game instead of summed across the season. Useful for spotting form and outliers a season total would smooth over.
 
+### Derived columns (Aggregate and Game Stats)
+
+`add_derived_metrics()` adds these columns to both tables. Every rate is per 96 minutes; ASA's per-100-passes PCOE column is dropped.
+
+- `post_shot_xgoals` = xG + xPlace (off-target shots count as zero), and `goals_minus_post_shot_xgoals`: finishing measured after placement is known.
+- `goals_minus_xgoals_calibrated`: G − xG after scaling each competition's xG to its actual goal total (USLS converts well under 100% of its xG, so raw G − xG is mostly negative).
+- `finishing_points`: points added minus k × xPoints added, with k = the league's points added per xPoint. It is finishing measured in standings points, calibrated the same way as G − xG.
+- `shot_leverage` = xPoints added / xG: how much each unit of xG was worth to the result, given the game state when it was taken.
+- `pass_difficulty` = 1 − xPass%: how hard the attempted passes were (NA for players with no passes).
+- `passes_completed_over_expected_p96`.
+- `onfield_usage` = share of team touches while on the field. It removes the minutes effect from `share_team_touches`.
+- `*_p96_stable`, for xG, xA, g+, PCOE and attempted passes: per-96 rates shrunk toward the position-group average by `STABILIZE_K` minutes, as `(96·total + k·group_rate) / (minutes + k)`. k comes from split-half reliability in USLS 2026, so a player with k minutes is weighted half on their own rate and half on the group's.
+
+### Teams
+
+Regular-season team table built from Game Stats and ASA's schedule:
+
+- record and points;
+- Poisson **xPts** from each match's xG for and against;
+- the gap between Pts and xPts.
+
+It also splits goals-vs-xG into four parts:
+
+- attack xPlace;
+- attack beating the keeper;
+- defense from the team's own keeper;
+- defense from opponents' xPlace (their misses and blocked shots).
+
 ### Player Cards
 
 A rated, position-grouped card view built on top of the Aggregate Stats ("xGoals + xPass") data — including the Aggregate across seasons toggle, so a multi-season composite rating is one checkbox away from a year-by-year one. Each card's subtitle shows the season(s) it covers (e.g. `2025-26` when split, `2025-26, 2024-25` when aggregated) — otherwise there'd be no visible sign the toggle did anything, since the same player can show up as more than one card (one per season) when seasons are split. For each position group, players are:
 
-1. Filtered to those above the 25th-percentile of minutes played *within that position group* (so bit-part players don't clutter the rankings). This is a separate, stricter filter than the sidebar's Minimum Minutes — it's computed dynamically per position group, so a player can pass Minimum Minutes and still be excluded from cards. A "Hide low-minute outliers" checkbox above the cards (on by default) lets you turn this off to see everyone who otherwise met Minimum Minutes, including small-sample players whose per-96 rates are noisy.
+1. **Outfield players: stabilized, not filtered.** Each per-96 input (xG, xA, g+, PCOE, passes) uses the `*_p96_stable` rate described above. A low-minute player's rate is pulled toward their position's average, so small samples can't top the rankings, and nobody is dropped for low minutes. **Goalkeepers** have no reliability estimate, so they still use raw rates and the old filter: keepers below the 25th percentile of GK minutes are hidden. The "Hide low-minute keepers" checkbox (on by default) turns that filter off.
 2. Scored on a 0–100 **composite** rating, computed from a different weighted blend of percentile ranks per position (see `compute_ratings()` in `app.R`):
-   - **FW**: xG/96, g+/96, shot-on-target %, xPass%
-   - **MF**: g+/96, xPass%, xG/96, passes/96
-   - **FB**: xPass%, g+/96, passes/96, xG/96
-   - **CB**: g+/96, xPass%, passes/96, xG/96
-   - **GK**: g+/96, goals prevented/96, save %
+   - **FW**: xG/96, g+/96, xA/96, PCOE/96
+   - **MF**: g+/96, PCOE/96, xG/96, passes/96
+   - **FB**: PCOE/96, g+/96, passes/96, xG/96
+   - **CB**: g+/96, PCOE/96, xA/96, xG/96
+   - **GK**: goals prevented/96 (60%), distribution (g+ passing/96, 20%), claiming (g+ claiming/96, 20%)
 3. Ranked within their position group and rendered as a card showing the composite score, rank, and four key stat tiles with percentile coloring (green/yellow/red)
 
-The displayed tiles aren't always identical to the composite inputs above — FB and CB cards swap in `ga_interrupting_p96` ("Int+/96") as a defense-specific stat instead of always showing the flattened g+/96 total, since g+'s six action components (see below) let defenders be judged on the component that actually reflects defending rather than a blended on/off-ball score. CB leads with Int+/96; FB shows it as its second tile alongside xPass%, since fullback play still leans more attacking.
+The tiles are the composite's inputs, in weight order, so the card shows what the rating is made of. The keeper card's fourth tile, save %, is the exception: it's shown uncolored as context, because it's the same shot-stopping skill as goals prevented (r ≈ 0.9). It's scored only when there's no game data to compute goals prevented. Outfield cards also show a pass difficulty line (1 − xPass%). It gives context for PCOE and is not scored.
+
+The passing input is PCOE/96 (passes completed over expected), not xPass%. xPass% measures how *hard* a player's passes were, not how well they were made, and it barely correlates with g+ passing. PCOE does correlate with g+ passing, and it is about as repeatable within a season and year over year as g+. Interrupting (Int+/96) was dropped from the CB/FB tiles because it isn't in the composite.
+
+Forwards are graded on chance creation (xA/96) as well as shooting. It replaced shot-on-target %, which had almost no within-season reliability in USLS 2026 (0.01), while xA/96 is about as reliable as g+/96. Attacking-third PCOE (ASA's `pass_origin_third` filter) was tested as the forward passing input and rejected: it isn't reliable for forwards.
+
+Center backs aren't graded on passes/96: team explains about 90% of a center back's passing volume, so it rated the team's possession style. xA/96 took its place (10%); for center backs it holds up year over year (r ≈ 0.9). Keepers aren't graded on total g+ or save %, since both largely repeat goals prevented, and the old shots-faced/96 tile measured the defense in front of the keeper. With only 9 qualifying keepers, distribution and claiming can't yet be tested for reliability.
 
 ### Stat Plotter
 
@@ -95,4 +129,4 @@ The cache is in-memory and process-scoped: it's shared across concurrent users o
 
 ## Known gaps
 
-- ASA doesn't expose raw defensive counting stats (tackles, interceptions, clearances, aerials) — g+'s `interrupting` component is the closest available proxy, which is why the CB/FB cards use it instead of anything more granular.
+- ASA doesn't expose raw defensive counting stats (tackles, interceptions, clearances, aerials) — g+'s `interrupting` component is the closest available proxy, and it is already part of the g+/96 total that every card uses.
