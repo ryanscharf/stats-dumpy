@@ -102,7 +102,10 @@ COLUMN_ORDER <- c(
   "goals",
   "xgoals",
   "xplace",
+  "post_shot_xgoals",
   "goals_minus_xgoals",
+  "goals_minus_xgoals_calibrated",
+  "goals_minus_post_shot_xgoals",
   "key_passes",
   "primary_assists",
   "xassists",
@@ -111,15 +114,19 @@ COLUMN_ORDER <- c(
   "xgoals_plus_xassists",
   "points_added",
   "xpoints_added",
+  "finishing_points",
+  "shot_leverage",
   # passing
   "attempted_passes",
   "pass_completion_percentage",
   "xpass_completion_percentage",
+  "pass_difficulty",
   "passes_completed_over_expected",
-  "passes_completed_over_expected_p100",
+  "passes_completed_over_expected_p96",
   "avg_distance_yds",
   "avg_vertical_distance_yds",
   "share_team_touches",
+  "onfield_usage",
   # goalkeeping
   "shots_faced",
   "shots_on_target_faced",
@@ -156,7 +163,31 @@ COLUMN_ORDER <- c(
   "ga_handling_p96",
   "ga_shotstopping_p96",
   "ga_sweeping_p96",
-  "goals_added_p96"
+  "goals_added_p96",
+  # small-sample-stabilized per-96 rates (see add_stable_rates())
+  "xgoals_p96_stable",
+  "goals_added_p96_stable",
+  "passes_completed_over_expected_p96_stable",
+  "attempted_passes_p96_stable",
+  "xassists_p96_stable"
+)
+
+# Stabilized per-96 rates. A raw per-96 rate over a few hundred minutes is
+# mostly noise, so instead of hiding low-minute players, each rate is
+# blended with its position group's average:
+#   stable = (96 * total + k * group_rate) / (minutes + k)
+# k is the number of minutes at which a player's own rate and the group
+# average get equal weight, k = M(1 - r) / r, from split-half reliability r
+# at M average minutes. Estimated on USL Super League 2026 (see
+# reports/usls-2026-game-stats-takeaways.qmd); other leagues are assumed
+# similar. Only stats with real within-season signal are listed — e.g. g+
+# interrupting has none, so there's no k to shrink it with.
+STABILIZE_K <- c(
+  xgoals = 260,
+  goals_added = 1440,
+  passes_completed_over_expected = 700,
+  attempted_passes = 60,
+  xassists = 1090
 )
 
 MULTISEASON_LEAGUES <- c("uslc", "usl1", "usls")
@@ -309,6 +340,16 @@ pct_rank <- function(x) {
   rank(x, ties.method = "average", na.last = "keep") / n * 100
 }
 
+# Row-wise weighted mean of the columns of m, skipping NAs and renormalizing
+# the weights that remain (NA when a row has no values at all).
+.wmean_na <- function(m, w) {
+  ok <- !is.na(m)
+  wm <- ok * rep(w, each = nrow(m))
+  out <- rowSums(replace(m, !ok, 0) * wm) / rowSums(wm)
+  out[rowSums(ok) == 0] <- NA_real_
+  out
+}
+
 compute_ratings <- function(
   df,
   leagues = NULL,
@@ -352,11 +393,12 @@ compute_ratings <- function(
 
   for (col in c(
     "xgoals",
-    "shots",
-    "shots_on_target",
+    "xassists",
+    "ga_passing",
+    "ga_claiming",
     "xpass_completion_percentage",
     "attempted_passes",
-    "ga_interrupting_p96"
+    "passes_completed_over_expected"
   )) {
     if (!col %in% names(df)) df[[col]] <- NA_real_
   }
@@ -365,16 +407,17 @@ compute_ratings <- function(
     mutate(pos_group = unname(POSITION_MAP[.data[[pos_col]]])) |>
     filter(!is.na(pos_group), !is.na(minutes_played), minutes_played > 0)
 
-  # Small-sample players (a handful of good/bad touches in limited minutes)
-  # can produce wild per-96 rates and skew rankings, so by default each
-  # position group excludes anyone below its own 25th-percentile of minutes
-  # played. This is separate from — and stricter than — the sidebar's
-  # Minimum Minutes filter, and can be turned off via apply_minutes_floor.
+  # Outfield rates are stabilized toward the position average below
+  # (add_stable_rates()), so small samples can't top the rankings and
+  # nobody needs hiding. Goalkeeper stats have no reliability estimate to
+  # stabilize with, so keepers keep the old guard: by default each keeper
+  # below the 25th percentile of keeper minutes is excluded. Separate from
+  # the sidebar's Minimum Minutes filter; off via apply_minutes_floor.
   if (apply_minutes_floor) {
     df <- df |>
       group_by(pos_group) |>
       mutate(min_thresh = quantile(minutes_played, 0.25, na.rm = TRUE)) |>
-      filter(minutes_played > min_thresh) |>
+      filter(pos_group != "GK" | minutes_played > min_thresh) |>
       select(-min_thresh) |>
       ungroup()
   }
@@ -440,13 +483,45 @@ compute_ratings <- function(
     df[["birth_date"]] <- NA_character_
   }
 
+  # Card rates. Outfield players get the stabilized versions (shrunk toward
+  # their position group's average by minutes played); keepers get raw
+  # rates, since STABILIZE_K was estimated on outfield players.
+  df <- add_stable_rates(df, "pos_group")
   df |>
     mutate(
-      xgoals_p96 = xgoals / minutes_played * 96,
-      goals_added_p96 = goals_added / minutes_played * 96,
-      shot_on_target_pct = shots_on_target / pmax(shots, 1),
-      xpass_pct = xpass_completion_percentage * 100,
-      passes_p96 = attempted_passes / minutes_played * 96,
+      is_gk = pos_group == "GK",
+      xgoals_p96 = if_else(is_gk, xgoals / minutes_played * 96, xgoals_p96_stable),
+      goals_added_p96 = if_else(
+        is_gk,
+        goals_added / minutes_played * 96,
+        goals_added_p96_stable
+      ),
+      pcoe_p96 = if_else(
+        is_gk,
+        passes_completed_over_expected / minutes_played * 96,
+        passes_completed_over_expected_p96_stable
+      ),
+      passes_p96 = if_else(
+        is_gk,
+        attempted_passes / minutes_played * 96,
+        attempted_passes_p96_stable
+      ),
+      xassists_p96 = if_else(
+        is_gk,
+        xassists / minutes_played * 96,
+        xassists_p96_stable
+      ),
+      # Keeper distribution and claiming (g+ components), raw per 96.
+      gk_dist_p96 = if_else(is_gk, ga_passing / minutes_played * 96, NA_real_),
+      gk_claim_p96 = if_else(is_gk, ga_claiming / minutes_played * 96, NA_real_),
+      # Pass difficulty is a style descriptor shown on the card, not graded:
+      # xPass% is the model's *expected* completion, so a high xPass% means
+      # easy passes, not good ones.
+      pass_difficulty = if_else(
+        coalesce(attempted_passes, 0) > 0,
+        1 - xpass_completion_percentage,
+        NA_real_
+      ),
       age = floor(
         as.numeric(Sys.Date() - suppressWarnings(as.Date(birth_date))) / 365.25
       )
@@ -455,46 +530,52 @@ compute_ratings <- function(
     mutate(
       pct_xg = pct_rank(xgoals_p96),
       pct_ga = pct_rank(goals_added_p96),
-      pct_sot = pct_rank(shot_on_target_pct),
-      pct_xp = pct_rank(xpass_pct),
+      pct_xa = pct_rank(xassists_p96),
+      pct_dist = pct_rank(gk_dist_p96),
+      pct_claim = pct_rank(gk_claim_p96),
+      pct_pcoe = pct_rank(pcoe_p96),
       pct_p96 = pct_rank(passes_p96),
       pct_save = pct_rank(save_pct),
-      pct_gp96 = pct_rank(goals_prevented_p96),
-      pct_sf96 = pct_rank(shots_faced_p96),
-      pct_int = pct_rank(ga_interrupting_p96)
+      pct_gp96 = pct_rank(goals_prevented_p96)
     ) |>
     ungroup() |>
     mutate(
+      # Passing skill is passes completed over expected per 96 (PCOE/96),
+      # which tracks g+ passing; it replaced xPass%, which doesn't.
+      # Forwards are graded on chance creation (xA/96) too; it replaced
+      # shot-on-target %, which has no within-season reliability (~0.01).
       composite = round(
         case_when(
           pos_group == "FW" ~ 0.35 *
             pct_xg +
-            0.35 * pct_ga +
-            0.15 * pct_sot +
-            0.15 * pct_xp,
+            0.30 * pct_ga +
+            0.20 * pct_xa +
+            0.15 * pct_pcoe,
           pos_group == "MF" ~ 0.30 *
             pct_ga +
-            0.30 * pct_xp +
+            0.30 * pct_pcoe +
             0.20 * pct_xg +
             0.20 * pct_p96,
           pos_group == "FB" ~ 0.35 *
-            pct_xp +
+            pct_pcoe +
             0.30 * pct_ga +
             0.20 * pct_p96 +
             0.15 * pct_xg,
+          # CB passes/96 was dropped: team explains ~90% of it, so it
+          # rated the team's possession style, not the center back.
           pos_group == "CB" ~ 0.45 *
             pct_ga +
-            0.35 * pct_xp +
-            0.10 * pct_p96 +
+            0.35 * pct_pcoe +
+            0.10 * pct_xa +
             0.10 * pct_xg,
-          pos_group == "GK" & !is.na(pct_gp96) ~ 0.40 *
-            pct_ga +
-            0.40 * pct_gp96 +
-            0.20 * pct_save,
-          pos_group == "GK" & !is.na(pct_save) ~ 0.60 *
-            pct_ga +
-            0.40 * pct_save,
-          pos_group == "GK" ~ pct_ga,
+          # Keepers: shot-stopping once (goals prevented; save % stands in
+          # when there's no game data), plus distribution and claiming.
+          # Total keeper g+ and save % are left out: both are mostly the
+          # same shot-stopping again (r ~0.9 with goals prevented).
+          pos_group == "GK" ~ .wmean_na(
+            cbind(coalesce(pct_gp96, pct_save), pct_dist, pct_claim),
+            c(0.60, 0.20, 0.20)
+          ),
           TRUE ~ NA_real_
         ),
         0
@@ -522,6 +603,140 @@ compute_ratings <- function(
     df[[paste0(col, "_p96")]] <- df[[col]] / pmax(df$minutes_played, 1) * 96
   }
   df
+}
+
+# Adds <stat>_p96_stable for each stat in STABILIZE_K: the per-96 rate
+# shrunk toward the minutes-weighted average rate of the player's group
+# (group_col, e.g. a position group). With k = 0 it's just the raw rate.
+add_stable_rates <- function(df, group_col) {
+  if (!all(c("minutes_played", group_col) %in% names(df))) {
+    return(df)
+  }
+  for (col in intersect(names(STABILIZE_K), names(df))) {
+    k <- STABILIZE_K[[col]]
+    df <- df |>
+      group_by(.data[[group_col]]) |>
+      mutate(
+        "{col}_p96_stable" := {
+          ok <- !is.na(.data[[col]])
+          rate <- 96 * sum(.data[[col]][ok]) / max(sum(minutes_played[ok]), 1)
+          (96 * .data[[col]] + k * rate) / (pmax(minutes_played, 0) + k)
+        }
+      ) |>
+      ungroup()
+  }
+  df
+}
+
+# Metrics derived from columns ASA already returns (all no-ops when the
+# inputs are missing, e.g. for the Goals Added or Salaries tables):
+#   post_shot_xgoals              xG + xPlace. ASA's xPlace is its keeper
+#                                 (post-shot) xG model minus its shooter xG
+#                                 model; shots the keeper model doesn't rate
+#                                 (off target) count as -xG.
+#   goals_minus_post_shot_xgoals  finishing once the shot is struck (beating
+#                                 the keeper); G-xG = xPlace + this.
+#   goals_minus_xgoals_calibrated goals - k * xG, k = goals / xG over the
+#                                 loaded data per competition, so a league
+#                                 whose xG runs hot doesn't make every
+#                                 shooter look like a bad finisher.
+#   finishing_points              points_added - k * xpoints_added, k =
+#                                 league points added per xPoint: finishing
+#                                 in standings points.
+#   shot_leverage                 xpoints_added / xG: how much the game
+#                                 state magnified a player's chances.
+#   pass_difficulty               1 - xPass% (ASA's xPass% is the expected
+#                                 completion rate, i.e. how easy the passes
+#                                 were).
+#   passes_completed_over_expected_p96
+#                                 replaces ASA's per-100-passes version so
+#                                 every rate in the app is per 96 minutes.
+#   onfield_usage                 share of team touches while on the pitch:
+#                                 share_team_touches * team minutes / own
+#                                 minutes. Raw share is mostly a minutes
+#                                 stat for part-time players.
+add_derived_metrics <- function(df) {
+  if (is.null(df) || nrow(df) == 0) {
+    return(df)
+  }
+  has <- function(...) all(c(...) %in% names(df))
+  league <- if (has("competition")) df$competition else rep("all", nrow(df))
+  ratio_by_league <- function(num, den) {
+    num_tot <- ave(coalesce(num, 0), league, FUN = sum)
+    den_tot <- ave(coalesce(den, 0), league, FUN = sum)
+    ifelse(den_tot > 0, num_tot / den_tot, NA_real_)
+  }
+
+  df <- select(df, -any_of("passes_completed_over_expected_p100"))
+  if (has("passes_completed_over_expected", "minutes_played")) {
+    df <- .append_p96(df, "passes_completed_over_expected")
+  }
+  if (has("xgoals", "xplace")) {
+    df$post_shot_xgoals <- df$xgoals + df$xplace
+    if (has("goals")) {
+      df$goals_minus_post_shot_xgoals <- df$goals - df$post_shot_xgoals
+    }
+  }
+  if (has("goals", "xgoals")) {
+    df$goals_minus_xgoals_calibrated <- df$goals -
+      ratio_by_league(df$goals, df$xgoals) * df$xgoals
+  }
+  if (has("points_added", "xpoints_added")) {
+    df$finishing_points <- df$points_added -
+      ratio_by_league(df$points_added, df$xpoints_added) * df$xpoints_added
+  }
+  if (has("xpoints_added", "xgoals")) {
+    df$shot_leverage <- ifelse(
+      df$xgoals > 0,
+      df$xpoints_added / df$xgoals,
+      NA_real_
+    )
+  }
+  if (has("xpass_completion_percentage")) {
+    passed <- if (has("attempted_passes")) coalesce(df$attempted_passes, 0) > 0 else TRUE
+    df$pass_difficulty <- ifelse(passed, 1 - df$xpass_completion_percentage, NA_real_)
+  }
+  if (has("share_team_touches", "minutes_played", "team_id")) {
+    # Team minutes on the pitch: in game rows, the match length (the most
+    # anyone on the team played); in season rows, the team's total player
+    # minutes / 11.
+    by_game <- has("game_id")
+    keys <- intersect(
+      c("team_id", if (by_game) "game_id" else "season_name"),
+      names(df)
+    )
+    df <- df |>
+      group_by(across(all_of(keys))) |>
+      mutate(
+        .team_minutes = if (by_game) {
+          max(minutes_played, na.rm = TRUE)
+        } else {
+          sum(minutes_played, na.rm = TRUE) / 11
+        }
+      ) |>
+      ungroup() |>
+      mutate(
+        onfield_usage = ifelse(
+          minutes_played > 0,
+          share_team_touches * .team_minutes / minutes_played,
+          NA_real_
+        )
+      ) |>
+      select(-.team_minutes)
+  }
+  df
+}
+
+# Stabilized season rates for the Aggregate table and plotter, grouped by
+# broad position (FW/MF/FB/CB/GK) like the Player Cards.
+add_position_stable_rates <- function(df) {
+  pos_col <- intersect(c("general_position", "primary_broad_position"), names(df))[1]
+  if (is.null(df) || is.na(pos_col)) {
+    return(df)
+  }
+  df$.pos_group <- unname(POSITION_MAP[df[[pos_col]]])
+  df <- add_stable_rates(df, ".pos_group")
+  select(df, -.pos_group)
 }
 
 # Returns one row per player (or per player-game, if by_game = TRUE) with:
@@ -753,7 +968,8 @@ fetch_agg <- function(
           paste(seasons, collapse = ", ")
         }
       }
-      attach_names(df, leagues)
+      df <- attach_names(add_derived_metrics(df), leagues)
+      add_position_stable_rates(df)
     },
     error = function(e) {
       showNotification(
@@ -803,7 +1019,7 @@ fetch_games <- function(leagues, seasons) {
       ga <- fetch_ga_totals(leagues, seasons, by_game = TRUE)
       df <- add_ga_columns(df, ga)
       df <- add_game_dates(df, leagues, seasons)
-      attach_names(df, leagues)
+      attach_names(add_derived_metrics(df), leagues)
     },
     error = function(e) {
       showNotification(
@@ -903,37 +1119,46 @@ add_game_dates <- function(df, leagues, seasons) {
 make_player_card <- function(row) {
   pos <- row$pos_group
 
+  # Tiles are the composite's inputs, in weight order. PCOE/96 = passes
+  # completed over expected per 96. (Int+/96 used to lead the CB card, but
+  # g+ interrupting has no within-season reliability, so it's not shown.)
   metric_defs <- switch(
     pos,
     FW = list(
       list("xG/96", .fmt(row$xgoals_p96, "%.2f"), row$pct_xg),
       list("g+/96", .fmt(row$goals_added_p96, "%.3f"), row$pct_ga),
-      list("SoT%", .fmt(row$shot_on_target_pct * 100, "%.0f%%"), row$pct_sot),
-      list("xPass%", .fmt(row$xpass_pct, "%.0f%%"), row$pct_xp)
+      list("xA/96", .fmt(row$xassists_p96, "%.2f"), row$pct_xa),
+      list("PCOE/96", .fmt(row$pcoe_p96, "%+.1f"), row$pct_pcoe)
     ),
     MF = list(
       list("g+/96", .fmt(row$goals_added_p96, "%.3f"), row$pct_ga),
-      list("xPass%", .fmt(row$xpass_pct, "%.0f%%"), row$pct_xp),
+      list("PCOE/96", .fmt(row$pcoe_p96, "%+.1f"), row$pct_pcoe),
       list("xG/96", .fmt(row$xgoals_p96, "%.2f"), row$pct_xg),
       list("P/96", .fmt(row$passes_p96, "%.0f"), row$pct_p96)
     ),
     FB = list(
-      list("xPass%", .fmt(row$xpass_pct, "%.0f%%"), row$pct_xp),
-      list("Int+/96", .fmt(row$ga_interrupting_p96, "%.3f"), row$pct_int),
+      list("PCOE/96", .fmt(row$pcoe_p96, "%+.1f"), row$pct_pcoe),
+      list("g+/96", .fmt(row$goals_added_p96, "%.3f"), row$pct_ga),
       list("P/96", .fmt(row$passes_p96, "%.0f"), row$pct_p96),
       list("xG/96", .fmt(row$xgoals_p96, "%.2f"), row$pct_xg)
     ),
     CB = list(
-      list("Int+/96", .fmt(row$ga_interrupting_p96, "%.3f"), row$pct_int),
-      list("xPass%", .fmt(row$xpass_pct, "%.0f%%"), row$pct_xp),
-      list("P/96", .fmt(row$passes_p96, "%.0f"), row$pct_p96),
-      list("g+/96", .fmt(row$goals_added_p96, "%.3f"), row$pct_ga)
-    ),
-    GK = list(
       list("g+/96", .fmt(row$goals_added_p96, "%.3f"), row$pct_ga),
-      list("Sv%", .fmt(row$save_pct * 100, "%.1f%%"), row$pct_save),
+      list("PCOE/96", .fmt(row$pcoe_p96, "%+.1f"), row$pct_pcoe),
+      list("xA/96", .fmt(row$xassists_p96, "%.2f"), row$pct_xa),
+      list("xG/96", .fmt(row$xgoals_p96, "%.2f"), row$pct_xg)
+    ),
+    # Save % is context only (no color): it is shot-stopping again.
+    GK = list(
       list("GlsPvt/96", .fmt(row$goals_prevented_p96, "%.3f"), row$pct_gp96),
-      list("Shots/96", .fmt(row$shots_faced_p96, "%.1f"), row$pct_sf96)
+      list("Dist/96", .fmt(row$gk_dist_p96, "%+.3f"), row$pct_dist),
+      list("Claim/96", .fmt(row$gk_claim_p96, "%+.3f"), row$pct_claim),
+      # Scored (and colored) only when it stands in for goals prevented.
+      list(
+        "Sv%",
+        .fmt(row$save_pct * 100, "%.1f%%"),
+        if (is.na(row$goals_prevented_p96)) row$pct_save else NA
+      )
     ),
     list()
   )
@@ -1000,6 +1225,21 @@ make_player_card <- function(row) {
         ),
         tags$div(class = "text-muted small", "composite")
       ),
+      if (pos != "GK" && !is.null(row$pass_difficulty) && !is.na(row$pass_difficulty)) {
+        tags$p(
+          class = "text-center text-muted mb-1",
+          style = "font-size:0.7rem",
+          tags$abbr(
+            title = paste(
+              "Share of passes an average player would NOT complete,",
+              "given where and how this player passes (100% − xPass%).",
+              "A style descriptor, not part of the composite."
+            ),
+            style = "cursor: help; text-decoration: none;",
+            sprintf("Pass difficulty %.0f%%", row$pass_difficulty * 100)
+          )
+        )
+      },
       if (!is.null(rank_str)) {
         tags$p(
           class = "text-center text-muted mb-2",
@@ -1161,6 +1401,27 @@ ui <- page_sidebar(
     ),
 
     nav_panel(
+      "Teams",
+      card(
+        height = "calc(100vh - 150px)",
+        full_screen = TRUE,
+        card_header(
+          class = "small text-muted",
+          paste(
+            "Regular-season games. Pts, GF and GA use official scores;",
+            "xPts are expected points from each match's xG (independent",
+            "Poisson). The four Δ columns split goal difference minus xG",
+            "difference (own goals excluded) into: attacking xPlace (shots",
+            "lost or gained between strike and keeper), beating the keeper,",
+            "own keeper vs post-shot xG, and opponents' xPlace as seen by",
+            "the keeper. Positive = helped the team."
+          )
+        ),
+        DTOutput("team_table")
+      )
+    ),
+
+    nav_panel(
       "Player Cards",
       div(
         style = "height: calc(100vh - 150px); overflow-y: auto; padding: 1rem;",
@@ -1168,20 +1429,25 @@ ui <- page_sidebar(
           class = "d-flex justify-content-end align-items-center text-muted small mb-1",
           style = "gap: 0.35rem;",
           tags$span(
-            "Hide low-minute outliers",
+            "Outfield rates are stabilized",
             tags$abbr(
               title = paste(
-                "Each position group normally excludes players below its",
-                "own 25th-percentile of minutes played, so a handful of",
-                "touches in limited minutes can't produce a wild per-96",
-                "rate and distort the rankings. This is separate from —",
-                "and stricter than — the sidebar's Minimum Minutes filter.",
-                "Uncheck to include everyone who otherwise met Minimum",
-                "Minutes."
+                "Each outfield per-96 rate on the cards is blended with the",
+                "position average, weighted by minutes played: a player's",
+                sprintf(
+                  "own rate counts for half at k minutes (%s for xG/96, %s",
+                  format(STABILIZE_K[["xgoals"]], big.mark = ","),
+                  format(STABILIZE_K[["goals_added"]], big.mark = ",")
+                ),
+                "for g+/96), more above that, less below. Small samples",
+                "can't top the rankings, so nobody is hidden. Keepers aren't",
+                "stabilized; the toggle hides keepers below the 25th",
+                "percentile of keeper minutes."
               ),
               style = "cursor: help; text-decoration: none;",
               " (?)"
-            )
+            ),
+            " · Hide low-minute keepers"
           ),
           div(
             style = "transform: scale(0.85); margin-bottom: -0.5rem;",
@@ -1296,7 +1562,12 @@ PLOT_COUNT_STATS <- c(
   "attempted_passes",
   "passes_completed_over_expected",
   "points_added",
-  "xpoints_added"
+  "xpoints_added",
+  "xplace",
+  "post_shot_xgoals",
+  "goals_minus_xgoals_calibrated",
+  "goals_minus_post_shot_xgoals",
+  "finishing_points"
 )
 
 PLOT_EXCLUDE <- c("player_id", "team_id", "matchday")
@@ -1321,13 +1592,149 @@ add_plot_rates <- function(df) {
 }
 
 stat_label <- function(col) {
-  per96 <- grepl("_p96$", col)
-  lbl <- gsub("_", " ", sub("_p96$", "", col))
+  stable <- grepl("_p96_stable$", col)
+  per96 <- stable || grepl("_p96$", col)
+  lbl <- gsub("_", " ", sub("_p96(_stable)?$", "", col))
   lbl <- sub("^ga ", "g+ ", lbl)
   lbl <- gsub("\\bxassists\\b", "xA", lbl)
   lbl <- gsub("\\bxgoals\\b", "xG", lbl)
   lbl <- sub("^goals added$", "g+ total", lbl)
-  if (per96) paste(lbl, "per 96") else lbl
+  lbl <- sub("^goals minus xG calibrated$", "G-xG (calibrated)", lbl)
+  lbl <- sub("^onfield usage$", "on-field usage", lbl)
+  if (per96) lbl <- paste(lbl, "per 96")
+  if (stable) lbl <- paste(lbl, "(stabilized)")
+  lbl
+}
+
+# --- teams --------------------------------------------------------------------
+
+fetch_schedule <- function(leagues, seasons) {
+  tryCatch(
+    as.data.frame(cached$get_games(
+      leagues = as.list(leagues),
+      seasons = if (length(seasons) == 0) NULL else as.list(seasons)
+    )),
+    error = function(e) NULL
+  )
+}
+
+# Expected points for one side from each team's match xG, treating goals as
+# independent Poisson draws.
+poisson_xpts <- function(xgf, xga, max_goals = 12) {
+  g <- 0:max_goals
+  mapply(
+    function(a, b) {
+      m <- outer(dpois(g, a), dpois(g, b)) # rows = our goals, cols = theirs
+      3 * sum(m[lower.tri(m)]) + sum(diag(m))
+    },
+    xgf,
+    xga
+  )
+}
+
+# One row per team-season from per-player game rows (fetch_games(), before
+# the Minimum Minutes filter) plus the games endpoint's official scores.
+# Regular-season games only: knockout games can end in penalties, which
+# Pts/xPts can't represent.
+compute_team_table <- function(games, schedule) {
+  need_g <- c(
+    "game_id", "team_id", "xgoals", "xplace", "goals",
+    "xgoals_gk_faced", "goals_conceded"
+  )
+  need_s <- c("game_id", "home_team_id", "home_score", "away_score")
+  if (is.null(games) || is.null(schedule) ||
+    !all(need_g %in% names(games)) || !all(need_s %in% names(schedule))) {
+    return(NULL)
+  }
+  if (!"knockout_game" %in% names(schedule)) schedule$knockout_game <- FALSE
+  if (!"season_name" %in% names(games)) games$season_name <- NA_character_
+  if (!"team_abbreviation" %in% names(games)) games$team_abbreviation <- NA_character_
+
+  side <- games |>
+    group_by(game_id, team_id) |>
+    summarise(
+      team = first(na.omit(c(team_abbreviation, team_id))),
+      season = first(season_name),
+      xg = sum(xgoals, na.rm = TRUE),
+      xplace = sum(xplace, na.rm = TRUE),
+      g_np = sum(goals, na.rm = TRUE),
+      psxg_faced = sum(xgoals_gk_faced, na.rm = TRUE),
+      conceded = sum(goals_conceded, na.rm = TRUE),
+      .groups = "drop"
+    )
+  sched <- schedule |>
+    transmute(
+      game_id,
+      home_team_id,
+      home_score,
+      away_score,
+      knockout = coalesce(as.logical(knockout_game), FALSE)
+    ) |>
+    distinct(game_id, .keep_all = TRUE)
+
+  tg <- side |>
+    inner_join(
+      select(side, game_id, opp_id = team_id, xga = xg),
+      by = "game_id",
+      relationship = "many-to-many"
+    ) |>
+    filter(team_id != opp_id) |>
+    inner_join(sched, by = "game_id") |>
+    filter(!knockout, !is.na(home_score), !is.na(away_score)) |>
+    mutate(
+      home = team_id == home_team_id,
+      gf = if_else(home, home_score, away_score),
+      ga = if_else(home, away_score, home_score),
+      pts = case_when(gf > ga ~ 3, gf == ga ~ 1, TRUE ~ 0),
+      xpts = poisson_xpts(xg, xga)
+    )
+  if (nrow(tg) == 0) {
+    return(NULL)
+  }
+
+  tg |>
+    group_by(team_id, season) |>
+    summarise(
+      Team = first(team),
+      GP = n(),
+      W = sum(pts == 3),
+      D = sum(pts == 1),
+      L = sum(pts == 0),
+      Pts = sum(pts),
+      xPts = sum(xpts),
+      GF = sum(gf),
+      GA = sum(ga),
+      xGF = sum(xg),
+      xGA = sum(xga),
+      att_place = sum(xplace),
+      att_keeper = sum(g_np) - sum(xg + xplace),
+      def_keeper = sum(psxg_faced) - sum(conceded),
+      def_opp_place = sum(xga) - sum(psxg_faced),
+      .groups = "drop"
+    ) |>
+    mutate(
+      `Pts − xPts` = Pts - xPts,
+      xGD = xGF - xGA,
+      `Total Δ vs xG` = att_place + att_keeper + def_keeper + def_opp_place
+    ) |>
+    group_by(season) |>
+    mutate(`xPts rank` = rank(-xPts, ties.method = "min")) |>
+    ungroup() |>
+    arrange(season, desc(Pts), desc(GF - GA)) |>
+    transmute(
+      Team,
+      Season = season,
+      GP, W, D, L, Pts,
+      xPts,
+      `Pts − xPts`,
+      `xPts rank`,
+      GF, GA, xGF, xGA, xGD,
+      `Δ attack: xPlace` = att_place,
+      `Δ attack: beat keeper` = att_keeper,
+      `Δ defense: own keeper` = def_keeper,
+      `Δ defense: opp. xPlace` = def_opp_place,
+      `Total Δ vs xG`
+    )
 }
 
 # Named vector (label -> column) of numeric columns the user can plot,
@@ -1571,6 +1978,8 @@ server <- function(input, output, session) {
     ))
   }
 
+  schedule_raw <- reactiveVal(NULL)
+
   do_fetch <- function() {
     fetch_agg_now()
     req(input$leagues)
@@ -1578,6 +1987,7 @@ server <- function(input, output, session) {
       leagues = input$leagues,
       seasons = input$seasons
     ))
+    schedule_raw(fetch_schedule(input$leagues, input$seasons))
   }
 
   session$onFlushed(
@@ -1650,6 +2060,32 @@ server <- function(input, output, session) {
       df <- arrange(df, date)
     }
     make_dt(df)
+  })
+
+  # Team sums need every player's minutes, so this uses the unfiltered game
+  # rows, not the Minimum-Minutes-filtered game_data().
+  output$team_table <- renderDT({
+    tt <- compute_team_table(game_data_raw(), schedule_raw())
+    validate(need(!is.null(tt), "Fetch stats to see the team table."))
+    datatable(
+      tt,
+      rownames = FALSE,
+      options = list(
+        scrollX = TRUE,
+        scrollY = "calc(100vh - 330px)",
+        scrollCollapse = TRUE,
+        paging = FALSE,
+        dom = "ft"
+      )
+    ) |>
+      formatRound(
+        c(
+          "xPts", "Pts − xPts", "xGF", "xGA", "xGD",
+          "Δ attack: xPlace", "Δ attack: beat keeper",
+          "Δ defense: own keeper", "Δ defense: opp. xPlace", "Total Δ vs xG"
+        ),
+        digits = 1
+      )
   })
 
   output$player_cards <- renderUI({
