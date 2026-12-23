@@ -323,6 +323,54 @@ attach_names <- function(df, leagues) {
   select(df, all_of(front), everything())
 }
 
+# Player bio/metadata from ASA's players endpoint: nationality, birth date,
+# height and weight. birth_date is already attached to the Aggregate/Game
+# Stats tables by attach_names(); the rest is kept off those tables and
+# shown on its own Player Metadata tab, with an optional join offered on
+# CSV download instead.
+fetch_player_metadata <- function(leagues) {
+  tryCatch(
+    {
+      players <- cached$get_players(leagues = as.list(leagues))
+      if (is.null(players) || nrow(players) == 0) {
+        return(NULL)
+      }
+      df <- players
+      if (all(c("height_ft", "height_in") %in% names(df))) {
+        df$height <- sprintf("%d'%d\"", df$height_ft, df$height_in)
+        df <- select(df, -height_ft, -height_in)
+      }
+      cols <- intersect(
+        c(
+          "player_id",
+          "player_name",
+          "nationality",
+          "birth_date",
+          "height",
+          "weight_lb"
+        ),
+        names(df)
+      )
+      select(df, all_of(cols), everything())
+    },
+    error = function(e) NULL
+  )
+}
+
+# Left-joins fetch_player_metadata() columns onto df by player_id, skipping
+# any metadata column df already has (e.g. birth_date, already attached by
+# attach_names()) so the join never produces duplicated/renamed columns.
+join_player_metadata <- function(df, meta) {
+  if (is.null(df) || is.null(meta) || !"player_id" %in% names(df)) {
+    return(df)
+  }
+  new_cols <- setdiff(names(meta), names(df))
+  if (length(new_cols) == 0) {
+    return(df)
+  }
+  left_join(df, select(meta, player_id, all_of(new_cols)), by = "player_id")
+}
+
 log_call <- function(fn, leagues, seasons) {
   message(sprintf(
     "%s(leagues = %s, season_name = %s)",
@@ -1367,7 +1415,7 @@ ui <- page_sidebar(
 
     hr(),
 
-    downloadButton("download_csv", "Download CSV", class = "w-100")
+    actionButton("download_csv_ask", "Download CSV", class = "w-100")
   ),
 
   navset_tab(
@@ -1418,6 +1466,15 @@ ui <- page_sidebar(
           )
         ),
         DTOutput("team_table")
+      )
+    ),
+
+    nav_panel(
+      "Player Metadata",
+      card(
+        height = "calc(100vh - 150px)",
+        full_screen = TRUE,
+        DTOutput("metadata_table")
       )
     ),
 
@@ -1979,6 +2036,7 @@ server <- function(input, output, session) {
   }
 
   schedule_raw <- reactiveVal(NULL)
+  player_metadata_raw <- reactiveVal(NULL)
 
   do_fetch <- function() {
     fetch_agg_now()
@@ -1988,6 +2046,7 @@ server <- function(input, output, session) {
       seasons = input$seasons
     ))
     schedule_raw(fetch_schedule(input$leagues, input$seasons))
+    player_metadata_raw(fetch_player_metadata(input$leagues))
   }
 
   session$onFlushed(
@@ -2086,6 +2145,23 @@ server <- function(input, output, session) {
         ),
         digits = 1
       )
+  })
+
+  output$metadata_table <- renderDT({
+    df <- player_metadata_raw()
+    validate(need(!is.null(df), "Fetch stats to see player metadata."))
+    datatable(
+      select(df, -any_of("player_id")),
+      filter = "top",
+      rownames = FALSE,
+      options = list(
+        scrollX = TRUE,
+        scrollY = "calc(100vh - 310px)",
+        scrollCollapse = TRUE,
+        paging = FALSE,
+        dom = "ft"
+      )
+    )
   })
 
   output$player_cards <- renderUI({
@@ -2285,32 +2361,62 @@ server <- function(input, output, session) {
     if (identical(input$tabs, "Game Stats")) game_data() else agg_data()
   })
 
-  output$download_csv <- downloadHandler(
-    filename = function() {
-      tab <- if (identical(input$tabs, "Game Stats")) {
-        "game"
-      } else {
-        input$agg_stat_type
-      }
-      leagues_str <- paste(input$leagues, collapse = "-")
-      seasons_str <- if (length(input$seasons) == 0) {
-        "all"
-      } else {
-        paste(input$seasons, collapse = "-")
-      }
-      sprintf("asa_%s_%s_%s.csv", tab, leagues_str, seasons_str)
-    },
-    content = function(file) {
-      df <- active_data()
-      if (is.null(df)) {
-        showNotification(
-          "No data to download — fetch stats first.",
-          type = "warning"
-        )
-        return(NULL)
-      }
-      write.csv(df, file, row.names = FALSE)
+  csv_filename <- function() {
+    tab <- if (identical(input$tabs, "Game Stats")) {
+      "game"
+    } else {
+      input$agg_stat_type
     }
+    leagues_str <- paste(input$leagues, collapse = "-")
+    seasons_str <- if (length(input$seasons) == 0) {
+      "all"
+    } else {
+      paste(input$seasons, collapse = "-")
+    }
+    sprintf("asa_%s_%s_%s.csv", tab, leagues_str, seasons_str)
+  }
+
+  csv_content <- function(file, with_metadata) {
+    df <- active_data()
+    if (is.null(df)) {
+      showNotification(
+        "No data to download — fetch stats first.",
+        type = "warning"
+      )
+      return(NULL)
+    }
+    if (with_metadata) {
+      df <- join_player_metadata(df, player_metadata_raw())
+    }
+    write.csv(df, file, row.names = FALSE)
+  }
+
+  # The Aggregate/Game Stats tables don't carry player bio data (nationality,
+  # height, weight — see fetch_player_metadata()), so downloading asks
+  # whether to join it in rather than always including or always omitting it.
+  observeEvent(input$download_csv_ask, {
+    showModal(modalDialog(
+      title = "Include player metadata?",
+      paste(
+        "Join nationality, birth date, height and weight onto this",
+        "download? (See the Player Metadata tab.)"
+      ),
+      footer = tagList(
+        modalButton("Cancel"),
+        downloadButton("download_without_meta", "No, stats only"),
+        downloadButton("download_with_meta", "Yes, include metadata", class = "btn-primary")
+      )
+    ))
+  })
+
+  output$download_with_meta <- downloadHandler(
+    filename = csv_filename,
+    content = function(file) csv_content(file, with_metadata = TRUE)
+  )
+
+  output$download_without_meta <- downloadHandler(
+    filename = csv_filename,
+    content = function(file) csv_content(file, with_metadata = FALSE)
   )
 }
 
