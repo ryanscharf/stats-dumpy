@@ -1402,8 +1402,10 @@ ui <- page_sidebar(
 
     nav_panel(
       "Teams",
+      div(
+        style = "height: calc(100vh - 150px); overflow-y: auto;",
       card(
-        height = "calc(100vh - 150px)",
+        height = "60vh",
         full_screen = TRUE,
         card_header(
           class = "small text-muted",
@@ -1418,6 +1420,28 @@ ui <- page_sidebar(
           )
         ),
         DTOutput("team_table")
+      ),
+      card(
+        full_screen = TRUE,
+        card_header(
+          div(
+            class = "d-flex flex-wrap align-items-end",
+            style = "gap: 1rem;",
+            selectizeInput("tc_team", "Team", choices = NULL, width = "140px"),
+            selectizeInput("tc_season", "Season", choices = NULL, width = "140px"),
+            numericInput(
+              "tc_min_minutes", "Highlight players with at least … minutes",
+              value = 400, min = 0, step = 100, width = "260px"
+            ),
+            tags$span(
+              class = "small text-muted mb-3",
+              "Click a row in the table above to pick a team. Uses the",
+              "Player Card composites (needs \"xGoals + xPass\" data)."
+            )
+          )
+        ),
+        plotOutput("team_card_plot", height = "560px")
+      )
       )
     ),
 
@@ -1955,6 +1979,81 @@ build_player_plot <- function(df, player, stats, x = "date", cumulative = FALSE)
     )
 }
 
+# Strip chart of Player Card composites by position: every player in grey,
+# one team's players above a minutes cutoff highlighted and labeled with their
+# rank within position. Ranks are recomputed within the chosen season, since
+# compute_ratings() pools every season it's given.
+TEAM_CARD_POS <- c(
+  GK = "Goalkeeper", CB = "Center back", FB = "Fullback",
+  MF = "Midfield", FW = "Forward"
+)
+
+build_team_card_plot <- function(ratings, team, season = NULL, min_minutes = 400) {
+  need <- c("composite", "pos_group", "team_abbreviation", "player_name", "minutes_played")
+  if (is.null(ratings) || !all(need %in% names(ratings)) || is.null(team) || !nzchar(team)) {
+    return(NULL)
+  }
+  d <- ratings |> filter(!is.na(composite), pos_group %in% names(TEAM_CARD_POS))
+  if (!is.null(season) && nzchar(season) && "season_name" %in% names(d)) {
+    d <- filter(d, season_name == season)
+  }
+  d <- d |>
+    group_by(pos_group) |>
+    mutate(
+      pos_rank = rank(-composite, ties.method = "min"),
+      pos_total = n()
+    ) |>
+    ungroup() |>
+    mutate(pos_group = factor(
+      pos_group,
+      levels = rev(intersect(names(TEAM_CARD_POS), unique(pos_group)))
+    ))
+  hl <- d |>
+    filter(team_abbreviation == team, minutes_played >= min_minutes) |>
+    mutate(lab = sprintf("%s %d/%d", sub("^.* ", "", player_name), pos_rank, pos_total))
+  if (nrow(d) == 0 || nrow(hl) == 0) {
+    return(NULL)
+  }
+  rest <- filter(d, !(team_abbreviation == team & minutes_played >= min_minutes))
+
+  ggplot(mapping = aes(composite, pos_group)) +
+    geom_vline(xintercept = 50, linetype = "dashed", color = "grey40", linewidth = 0.4) +
+    geom_point(
+      data = rest,
+      position = position_jitter(height = 0.14, width = 0, seed = 7),
+      color = "grey78", size = 2.1
+    ) +
+    geom_point(data = hl, shape = 21, fill = "#7570B3", color = "white", size = 4.2, stroke = 1) +
+    geom_text_repel(
+      data = hl, aes(label = lab), size = 3.6, color = "grey15", seed = 3,
+      bg.color = "white", bg.r = 0.15,
+      box.padding = 0.35, point.padding = 0.3, min.segment.length = 0,
+      max.overlaps = Inf, segment.color = "grey60", segment.size = 0.3
+    ) +
+    scale_y_discrete(labels = TEAM_CARD_POS, drop = TRUE) +
+    scale_x_continuous(limits = c(0, 100), breaks = seq(0, 100, 25)) +
+    labs(
+      title = sprintf("Where %s's regulars rank on the Player Cards", team),
+      subtitle = sprintf(
+        "%sGrey = all other players. Purple = %s, %s+ minutes, labeled with rank within position.",
+        if (!is.null(season) && nzchar(season)) paste0(season, ". ") else "",
+        team,
+        format(min_minutes, big.mark = ",")
+      ),
+      x = "Player Card composite (0\u2013100)",
+      y = NULL,
+      caption = "Data: American Soccer Analysis\nChart: @ryanscharf.com"
+    ) +
+    theme_minimal(base_size = 13) +
+    theme(
+      panel.grid.minor = element_blank(),
+      panel.grid.major.y = element_blank(),
+      plot.title = element_text(face = "bold", size = 17),
+      plot.subtitle = element_text(color = "grey35"),
+      plot.title.position = "plot"
+    )
+}
+
 # --- server -------------------------------------------------------------------
 
 server <- function(input, output, session) {
@@ -2064,15 +2163,18 @@ server <- function(input, output, session) {
 
   # Team sums need every player's minutes, so this uses the unfiltered game
   # rows, not the Minimum-Minutes-filtered game_data().
+  team_tbl <- reactive(compute_team_table(game_data_raw(), schedule_raw()))
+
   output$team_table <- renderDT({
-    tt <- compute_team_table(game_data_raw(), schedule_raw())
+    tt <- team_tbl()
     validate(need(!is.null(tt), "Fetch stats to see the team table."))
     datatable(
       tt,
       rownames = FALSE,
+      selection = "single",
       options = list(
         scrollX = TRUE,
-        scrollY = "calc(100vh - 330px)",
+        scrollY = "calc(60vh - 200px)",
         scrollCollapse = TRUE,
         paging = FALSE,
         dom = "ft"
@@ -2088,13 +2190,12 @@ server <- function(input, output, session) {
       )
   })
 
-  output$player_cards <- renderUI({
+  # Player Card ratings, shared by the Player Cards tab and the Teams chart.
+  # NULL until "xGoals + xPass" data is loaded.
+  card_ratings <- reactive({
     df <- agg_data()
     if (is.null(df) || !"xgoals" %in% names(df)) {
-      return(p(
-        class = "text-muted p-3",
-        'Switch to "xGoals + xPass" and fetch to see player cards.'
-      ))
+      return(NULL)
     }
 
     gk_agg <- local({
@@ -2127,12 +2228,23 @@ server <- function(input, output, session) {
       }
     })
 
-    ratings <- compute_ratings(
+    compute_ratings(
       df,
       input$leagues,
       gk_agg,
       apply_minutes_floor = isTRUE(input$pc_minutes_floor)
     )
+  })
+
+  output$player_cards <- renderUI({
+    df <- agg_data()
+    if (is.null(df) || !"xgoals" %in% names(df)) {
+      return(p(
+        class = "text-muted p-3",
+        'Switch to "xGoals + xPass" and fetch to see player cards.'
+      ))
+    }
+    ratings <- card_ratings()
     if (is.null(ratings) || nrow(ratings) == 0) {
       return(p(
         class = "text-muted p-3",
@@ -2142,6 +2254,66 @@ server <- function(input, output, session) {
 
     render_player_cards(ratings)
   })
+
+  # --- Teams: roster on the Player Cards ------------------------------------
+  observeEvent(card_ratings(), {
+    r <- card_ratings()
+    teams <- if (!is.null(r) && "team_abbreviation" %in% names(r)) {
+      sort(unique(na.omit(r$team_abbreviation)))
+    } else {
+      character(0)
+    }
+    seasons <- if (!is.null(r) && "season_name" %in% names(r)) {
+      sort(unique(na.omit(r$season_name)), decreasing = TRUE)
+    } else {
+      character(0)
+    }
+    keep <- function(cur, choices) {
+      if (!is.null(cur) && cur %in% choices) cur else choices[1]
+    }
+    updateSelectizeInput(session, "tc_team", choices = teams,
+                         selected = keep(input$tc_team, teams))
+    updateSelectizeInput(session, "tc_season", choices = seasons,
+                         selected = keep(input$tc_season, seasons))
+  }, ignoreNULL = FALSE)
+
+  # Clicking a team-table row picks that team (and season) for the chart.
+  observeEvent(input$team_table_rows_selected, {
+    tt <- team_tbl()
+    i <- input$team_table_rows_selected
+    req(tt, length(i) == 1, i <= nrow(tt))
+    updateSelectizeInput(session, "tc_team", selected = tt$Team[i])
+    if (!is.na(tt$Season[i])) {
+      updateSelectizeInput(session, "tc_season", selected = tt$Season[i])
+    }
+  })
+
+  output$team_card_plot <- renderPlot(
+    {
+      r <- card_ratings()
+      validate(need(
+        !is.null(r) && nrow(r) > 0,
+        'Switch Aggregate Stats to "xGoals + xPass" and fetch to see this chart.'
+      ))
+      validate(need(
+        "team_abbreviation" %in% names(r),
+        'Turn off "Aggregate across teams" to see a team\'s players.'
+      ))
+      req(input$tc_team)
+      p <- build_team_card_plot(
+        r,
+        team = input$tc_team,
+        season = input$tc_season,
+        min_minutes = if (is.numeric(input$tc_min_minutes)) input$tc_min_minutes else 400
+      )
+      validate(need(
+        !is.null(p),
+        sprintf("No %s players with enough minutes in this selection.", input$tc_team)
+      ))
+      p
+    },
+    res = 96
+  )
 
   # --- Stat Plotter ---------------------------------------------------------
   plot_df <- reactive({
