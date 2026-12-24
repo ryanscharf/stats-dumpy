@@ -2249,6 +2249,23 @@ server <- function(input, output, session) {
       )
   })
 
+  output$metadata_table <- renderDT({
+    df <- player_metadata_raw()
+    validate(need(!is.null(df), "Fetch stats to see player metadata."))
+    datatable(
+      select(df, -any_of("player_id")),
+      filter = "top",
+      rownames = FALSE,
+      options = list(
+        scrollX = TRUE,
+        scrollY = "calc(100vh - 310px)",
+        scrollCollapse = TRUE,
+        paging = FALSE,
+        dom = "ft"
+      )
+    )
+  })
+
   # Player Card ratings, shared by the Player Cards tab and the Teams chart.
   # NULL until "xGoals + xPass" data is loaded.
   card_ratings <- reactive({
