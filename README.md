@@ -69,7 +69,7 @@ It also splits goals-vs-xG into four parts:
 - defense from the team's own keeper;
 - defense from opponents' xPlace (their misses and blocked shots).
 
-Below the table, **Where a team's regulars rank on the Player Cards** plots every player's card composite by position: the league in grey, the chosen team's players above a minutes cutoff (400 by default) in purple, each labeled with their rank within position. Pick the team and season in the card header, or click a row in the team table. Ranks are recomputed within the chosen season. It uses the Player Card ratings, so it needs "xGoals + xPass" data and is unavailable when Aggregate across teams is on.
+Below the table, **Where a team's regulars rank on the Player Cards** plots every player's card composite by position: the league in grey, the chosen team's players above a minutes cutoff (400 by default) in purple, each labeled with their rank within position. Pick the team in the card header, or click a row in the team table. The season comes from the sidebar; if several are loaded and not aggregated, the chart shows the latest, or the season of the team-table row you click, and ranks are recomputed within that season. It uses the Player Card ratings, so it needs "xGoals + xPass" data and is unavailable when Aggregate across teams is on.
 
 ### Player Cards
 

@@ -1476,7 +1476,6 @@ ui <- page_sidebar(
             class = "d-flex flex-wrap align-items-end",
             style = "gap: 1rem;",
             selectizeInput("tc_team", "Team", choices = NULL, width = "140px"),
-            selectizeInput("tc_season", "Season", choices = NULL, width = "140px"),
             numericInput(
               "tc_min_minutes", "Highlight players with at least … minutes",
               value = 400, min = 0, step = 100, width = "260px"
@@ -2332,25 +2331,28 @@ server <- function(input, output, session) {
   })
 
   # --- Teams: roster on the Player Cards ------------------------------------
+  tc_season <- reactiveVal(NULL)
+
   observeEvent(card_ratings(), {
     r <- card_ratings()
+    keep <- function(cur, choices) {
+      if (!is.null(cur) && cur %in% choices) cur else choices[1]
+    }
     teams <- if (!is.null(r) && "team_abbreviation" %in% names(r)) {
       sort(unique(na.omit(r$team_abbreviation)))
     } else {
       character(0)
     }
+    # Seasons come from the sidebar. With several loaded and not aggregated,
+    # the chart shows the latest until a team-table row picks another.
     seasons <- if (!is.null(r) && "season_name" %in% names(r)) {
       sort(unique(na.omit(r$season_name)), decreasing = TRUE)
     } else {
       character(0)
     }
-    keep <- function(cur, choices) {
-      if (!is.null(cur) && cur %in% choices) cur else choices[1]
-    }
+    tc_season(keep(tc_season(), seasons))
     updateSelectizeInput(session, "tc_team", choices = teams,
                          selected = keep(input$tc_team, teams))
-    updateSelectizeInput(session, "tc_season", choices = seasons,
-                         selected = keep(input$tc_season, seasons))
   }, ignoreNULL = FALSE)
 
   # Clicking a team-table row picks that team (and season) for the chart.
@@ -2359,9 +2361,7 @@ server <- function(input, output, session) {
     i <- input$team_table_rows_selected
     req(tt, length(i) == 1, i <= nrow(tt))
     updateSelectizeInput(session, "tc_team", selected = tt$Team[i])
-    if (!is.na(tt$Season[i])) {
-      updateSelectizeInput(session, "tc_season", selected = tt$Season[i])
-    }
+    if (!is.na(tt$Season[i])) tc_season(tt$Season[i])
   })
 
   output$team_card_plot <- renderPlot(
@@ -2379,7 +2379,7 @@ server <- function(input, output, session) {
       p <- build_team_card_plot(
         r,
         team = input$tc_team,
-        season = input$tc_season,
+        season = tc_season(),
         min_minutes = if (is.numeric(input$tc_min_minutes)) input$tc_min_minutes else 400
       )
       validate(need(
