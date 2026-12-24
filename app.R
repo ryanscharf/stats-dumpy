@@ -1479,11 +1479,6 @@ ui <- page_sidebar(
             numericInput(
               "tc_min_minutes", "Highlight players with at least … minutes",
               value = 400, min = 0, step = 100, width = "260px"
-            ),
-            tags$span(
-              class = "small text-muted mb-3",
-              "Click a row in the table above to pick a team. Uses the",
-              "Player Card composites (needs \"xGoals + xPass\" data)."
             )
           )
         ),
